@@ -75,7 +75,6 @@ JOIN_MODES = {
         "max_gap": 75,
         "cool_min": 18 * 60,
         "cool_max": 25 * 60,
-        "daily_cap": 25,
     },
     "balanced": {
         "label": "⚖️ Balanced (5/batch, 10-15m cool)",
@@ -84,16 +83,14 @@ JOIN_MODES = {
         "max_gap": 45,
         "cool_min": 10 * 60,
         "cool_max": 15 * 60,
-        "daily_cap": 40,
     },
     "fast": {
         "label": "⚡ Fast (5-12s, No Batch Cool)",
-        "batch_size": 999,
+        "batch_size": 999999,
         "min_gap": 5,
         "max_gap": 12,
         "cool_min": 0,
         "cool_max": 0,
-        "daily_cap": 999,
     },
 }
 
@@ -383,7 +380,6 @@ def get_user_container(uid: int) -> dict:
         }
     else:
         raw = db["users"][key]
-        # Seamless auto-migration from old single-account DB structure
         if "accounts" not in raw:
             old_hud = raw.pop("live_msg_id", 0)
             migrated_acc = normalize_account_dict(raw)
@@ -629,7 +625,6 @@ def calc_staggered_start_ts(uid: int, slot: str) -> tuple[float, bool]:
             other_nexts.append(ort["next_run_ts"])
 
     if other_nexts:
-        # Check if base_target collides within 15 min of another running slot
         if any(abs(base_target - ot) < min(900, interval_sec // 3) for ot in other_nexts):
             staggered = now + max(120, interval_sec // 2) + random.randint(-120, 180)
             cand_dt = datetime.fromtimestamp(staggered, IST)
@@ -863,7 +858,6 @@ def build_live_hud(uid: int) -> tuple[str, list]:
     jq = acc["join_queue"]
     w_len = len(acc.get("watched", {}))
 
-    # If any slot is currently broadcasting, show THAT slot live!
     bc_slot = slot
     if not rt["broadcasting"]:
         for s in sorted_slots(uid):
@@ -915,7 +909,6 @@ def build_live_hud(uid: int) -> tuple[str, list]:
         else ""
     )
 
-    # Compact summary of other slots (if user has 2+ accounts)
     other_lines = []
     for s in sorted_slots(uid):
         if s == slot:
@@ -1342,7 +1335,7 @@ async def connect_acc_client(uid: int, slot: str) -> bool:
         return False
 
 
-# ==================== SMART LIMIT-AWARE BULK JOINER ENGINE ====================
+# ==================== SMART LIMIT-AWARE BULK JOINER ENGINE (NO DAILY CAP) ====================
 async def refresh_joined_cache(uid: int, slot: str, force: bool = False):
     rt = get_art(uid, slot)
     client: TelegramClient | None = rt.get("client")
@@ -1364,7 +1357,6 @@ async def refresh_joined_cache(uid: int, slot: str, force: bool = False):
 
 
 async def extract_links_from_slot(uid: int, src_slot: str, kind: str = "both") -> tuple[list[str], int, str | None]:
-    """Extracts public @username links from src_slot. Returns (links, private_count, error)."""
     srt = get_art(uid, src_slot)
     client: TelegramClient | None = srt.get("client")
     if not client or not client.is_connected():
@@ -1420,34 +1412,16 @@ async def process_one_join_step(uid: int, slot: str):
                 return
             client = rt["client"]
 
-        # Reset daily counter if new IST day
+        # Track daily count purely as stats (NO daily limit)
         today = today_ist_str()
         if jq.get("daily_date") != today:
             jq["daily_date"] = today
             jq["daily_count"] = 0
 
         cfg = JOIN_MODES.get(jq.get("mode", "safe"), JOIN_MODES["safe"])
-
-        # Daily soft-cap protection
-        if jq["daily_count"] >= cfg["daily_cap"]:
-            jq["enabled"] = False
-            jq["status_text"] = f"Daily cap ({cfg['daily_cap']}) reached — Paused for safety"
-            save_db()
-            try:
-                await bot.send_message(
-                    uid,
-                    f"<b>🛡 Bulk Joiner Paused [Acc #{slot}]</b>\n"
-                    f"Aaj ke <b>{cfg['daily_cap']}</b> safe joins complete ho gaye.\n"
-                    f"Queue me abhi <b>{len(jq['items'])}</b> links baaki hain — kal Resume dabana (ya mode Fast kar lena).",
-                    parse_mode="html",
-                )
-            except Exception:
-                pass
-            return
-
         await refresh_joined_cache(uid, slot)
 
-        # Pop & skip already-joined public groups instantly (0 API cost!)
+        # Pop & skip already-joined public groups instantly (0 API cost)
         target_link = None
         parsed = None
         while jq["items"]:
@@ -1487,7 +1461,6 @@ async def process_one_join_step(uid: int, slot: str):
             hit_api_join = True
             jq["status_text"] = f"Joined {target_link[:24]}"
         except FloodWaitError as e:
-            # Put link back at front of queue so nothing is lost!
             jq["items"].insert(0, target_link)
             jq["batch_count"] = 0
             wait_s = int(e.seconds)
@@ -1551,7 +1524,6 @@ async def process_one_join_step(uid: int, slot: str):
             jq["fail_log"] = fl[:20]
             jq["status_text"] = f"Err: {type(e).__name__}"
 
-        # Check if queue is finished
         if not jq["items"]:
             jq["enabled"] = False
             jq["next_ts"] = 0.0
@@ -1560,7 +1532,6 @@ async def process_one_join_step(uid: int, slot: str):
             await notify_join_done(uid, slot)
             return
 
-        # Schedule next join with Telegram-safe pacing + batch cooldown
         if hit_api_join and cfg["cool_max"] > 0 and jq["batch_count"] >= cfg["batch_size"]:
             cool = random.randint(cfg["cool_min"], cfg["cool_max"])
             jq["batch_count"] = 0
@@ -2238,6 +2209,7 @@ async def show_joiner_menu(event, uid: int):
 
     st_lbl = "🟢 RUNNING" if jq["enabled"] else ("⏸ PAUSED" if jq["items"] else "⚪️ IDLE")
     nxt_lbl = fmt_countdown(jq["next_ts"]) if (jq["enabled"] and jq["next_ts"] > 0) else "Paused"
+    batch_str = f"{jq['batch_count']}/{cfg['batch_size']}" if cfg["cool_max"] > 0 else "No Batch Cap"
 
     toggle_btn = (
         Button.inline("⏸ Pause Joiner", b"jn_pause")
@@ -2261,9 +2233,9 @@ async def show_joiner_menu(event, uid: int):
         f"<b>Mode:</b> <code>{cfg['label']}</code>\n"
         f"<b>State:</b> <code>{esc(jq['status_text'])}</code>\n\n"
         f"<b>Pending Queue:</b> <code>{len(jq['items'])} links</code>\n"
-        f"<b>Today's Joins:</b> <code>{jq['daily_count']}/{cfg['daily_cap']}</code> | <b>Batch:</b> <code>{jq['batch_count']}/{cfg['batch_size']}</code>\n"
+        f"<b>Today's Joins:</b> <code>{jq['daily_count']} (No Limit)</code> | <b>Batch:</b> <code>{batch_str}</code>\n"
         f"<b>Stats:</b> ✅ {jq['joined']} | ☑️ Already {jq['already']} | ⏳ Req {jq['requested']} | ❌ Fail {jq['failed']}\n\n"
-        f"<i>Telegram 5-6 join pe timeout deta hai — Safe mode 4 join karke 18-25m cool leta hai aur FloodWait pe khud auto-resume hota hai.</i>",
+        f"<i>Daily cap OFF hai — Telegram FloodWait aane par bot khud wait karke auto-resume ho jayega.</i>",
         buttons=btns,
     )
 
@@ -2274,7 +2246,6 @@ async def show_extract_menu(event, uid: int):
     for s in sorted_slots(uid):
         if s == active:
             continue
-        a = get_acc(uid, s)
         btns.append([
             Button.inline(f"Acc #{s} Groups", f"jn_ext_{s}_groups".encode()),
             Button.inline(f"Acc #{s} Channels", f"jn_ext_{s}_channels".encode()),
@@ -2900,7 +2871,7 @@ async def callback_handler(event):
             f"<b>Total Pending Queue:</b> <code>{len(jq['items'])}</code>"
             f"{priv_note}",
             buttons=[
-                [Button.inline("▶️ Start Safe Bulk Join", b"jn_start")],
+                [Button.inline("▶️ Start Bulk Join", b"jn_start")],
                 [Button.inline("⬅️ Joiner Menu", b"menu_joiner")],
             ],
         )
@@ -3736,9 +3707,9 @@ async def input_handler(event):
         await event.respond(
             f"<b>✅ {added} Valid Links Queue Me Add Ho Gaye [Acc #{slot}]!</b>\n"
             f"Ignored/Invalid: <code>{invalid}</code> | Total Pending: <code>{len(jq['items'])}</code>\n\n"
-            f"<i>Safe Mode: 4 joins/batch → 18–25m cooldown → Auto-Resume.</i>",
+            f"<i>No Daily Limit — Safe/Balanced/Fast mode choose karke Start dabao.</i>",
             buttons=[
-                [Button.inline("▶️ Start Safe Bulk Join", b"jn_start")],
+                [Button.inline("▶️ Start Bulk Join", b"jn_start")],
                 [Button.inline("📦 Open Joiner Menu", b"menu_joiner"), Button.inline("⬅️ Panel", b"home")],
             ],
             parse_mode="html",
@@ -4196,7 +4167,7 @@ async def main():
     asyncio.create_task(joiner_loop())
     asyncio.create_task(live_hud_ticker_loop())
     asyncio.create_task(watchdog_loop())
-    print(f"[Bot] {BOT_USERNAME} v2 (Multi-Slot + Cloner + Smart Bulk Joiner) started.")
+    print(f"[Bot] {BOT_USERNAME} v2 (Multi-Slot + Cloner + Unlimited Bulk Joiner) started.")
     await bot.run_until_disconnected()
 
 
