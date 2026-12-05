@@ -16,10 +16,12 @@ from telethon.errors import (
     ChatAdminRequiredError,
     ChatWriteForbiddenError,
     FloodWaitError,
+    InputUserDeactivatedError,
     MessageIdInvalidError,
     MessageNotModifiedError,
     PasswordHashInvalidError,
     PeerFloodError,
+    PeerIdInvalidError,
     PhoneCodeExpiredError,
     PhoneCodeInvalidError,
     RPCError,
@@ -29,6 +31,7 @@ from telethon.errors import (
     UserBannedInChannelError,
     UserDeactivatedBanError,
     UserDeactivatedError,
+    UserIsBlockedError,
 )
 from telethon.extensions import html as tg_html
 from telethon.sessions import StringSession
@@ -63,7 +66,8 @@ BOT_START_TS = time.time()
 
 # ==================== GLOBAL STATE ====================
 bot = TelegramClient("bot_session", BOT_API_ID, BOT_API_HASH)
-db = {"authorized_users": [], "users": {}, "backup_msg_id": 0}
+BOT_USERNAME = "is bot"
+db = {"authorized_users": [], "users": {}, "backup_msg_id": 0, "known_users": {}}
 runtime = {}
 backup_task: asyncio.Task | None = None
 cloud_status = "Local Only (BACKUP_CHAT_ID not set)"
@@ -206,12 +210,12 @@ def default_user_data() -> dict:
         "blacklist": [],
         "auto_blacklist": False,
         "ad_text": "",
-        "ads": [],                   # Up to 5 HTML ad variants
+        "ads": [],
         "ad_rotation": "single",     # single | cycle | per_group
         "ad_cycle_idx": 0,
         "link_preview": False,
         "running": False,
-        "live_msg_id": 0,            # Permanent pinned Live HUD message ID
+        "live_msg_id": 0,
         "interval_minutes": 120,
         "jitter_minutes": 10,
         "min_delay": 0,
@@ -225,6 +229,8 @@ def default_user_data() -> dict:
         "window_end": "22:00",
         "dm_reply_enabled": True,
         "lead_notify_enabled": True,
+        "lead_alert_target": None,   # int user_id or "@username" or None (fallback to current chat)
+        "lead_alert_label": "",
         "dm_reply_text": "Dm on @Heb47",
         "replied_users": [],
         "stats": {
@@ -257,7 +263,6 @@ def get_user(uid: int) -> dict:
         for sk, sv in base["stats"].items():
             if sk not in u["stats"]:
                 u["stats"][sk] = sv
-        # Auto-migrate legacy single ad_text into ads list
         if not u.get("ads") and (u.get("ad_text") or "").strip():
             u["ads"] = [u["ad_text"]]
     return db["users"][key]
@@ -301,7 +306,7 @@ def get_rt(uid: int) -> dict:
             "hud_lock": asyncio.Lock(),
             "cancel_event": asyncio.Event(),
             "broadcasting": False,
-            "live_progress": None,   # dict when actively broadcasting
+            "live_progress": None,
             "next_run_ts": 0.0,
             "state": None,
             "temp": {},
@@ -333,6 +338,68 @@ async def safe_edit(event, text, buttons=None, parse_mode="html", link_preview=F
         pass
     except Exception:
         pass
+
+
+# ==================== ALERT TARGET RESOLVER ====================
+def alert_target_display(u: dict, uid: int) -> str:
+    lbl = (u.get("lead_alert_label") or "").strip()
+    raw = u.get("lead_alert_target")
+    if lbl:
+        return lbl
+    if raw:
+        return str(raw)
+    return f"Current Chat ({uid})"
+
+
+async def resolve_alert_target(u: dict, fallback_uid: int):
+    raw = u.get("lead_alert_target")
+    if not raw:
+        return fallback_uid
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if re.fullmatch(r"-?\d+", s):
+            val = int(s)
+            u["lead_alert_target"] = val
+            return val
+        uname = s.lstrip("@").lower()
+        known_id = db.get("known_users", {}).get(uname)
+        if known_id:
+            u["lead_alert_target"] = int(known_id)
+            u["lead_alert_label"] = f"@{s.lstrip('@')} ({known_id})"
+            save_db()
+            return int(known_id)
+        try:
+            ent = await bot.get_entity(uname)
+            u["lead_alert_target"] = ent.id
+            u["lead_alert_label"] = f"@{s.lstrip('@')} ({ent.id})"
+            save_db()
+            return ent.id
+        except Exception:
+            return f"@{s.lstrip('@')}"
+    return fallback_uid
+
+
+async def send_alert_safe(target, text: str) -> tuple[bool, str]:
+    """Sends a bot message to target (int ID or @username) and returns (ok, error_reason)."""
+    try:
+        await bot.send_message(target, text, parse_mode="html", link_preview=False)
+        return True, ""
+    except UserIsBlockedError:
+        return False, "Us account ne bot ko BLOCK kar rakha hai. Unblock karke /start dabao."
+    except (PeerIdInvalidError, InputUserDeactivatedError, ValueError) as e:
+        return (
+            False,
+            f"Us Main ID se abhi tak {BOT_USERNAME} par /start nahi bheja gaya (ya username/ID galat hai).",
+        )
+    except RPCError as e:
+        msg = (getattr(e, "message", "") or str(e)).upper()
+        if "USER_IS_BLOCKED" in msg or "PEER_ID_INVALID" in msg or "BOT_INITIATED" in msg or "CAN'T INITIATE" in msg:
+            return False, f"Us Main ID se pehle {BOT_USERNAME} par /start bhejo!"
+        return False, str(e)
+    except Exception as e:
+        return False, str(e)
 
 
 # ==================== TIME WINDOW & JITTER MATH ====================
@@ -415,6 +482,10 @@ def load_db_local():
                 db.update(loaded)
         except Exception as e:
             print(f"[DB Load Error] {e}")
+    db.setdefault("authorized_users", [])
+    db.setdefault("users", {})
+    db.setdefault("backup_msg_id", 0)
+    db.setdefault("known_users", {})
     if OWNER_ID not in db["authorized_users"]:
         db["authorized_users"].append(OWNER_ID)
 
@@ -589,7 +660,6 @@ def build_live_hud(uid: int) -> tuple[str, list]:
     st = u["stats"]
     w_len = len(u.get("watched", {}))
 
-    # STATE 1: LIVE BROADCASTING RIGHT NOW
     if rt["broadcasting"] and rt.get("live_progress"):
         lp = rt["live_progress"]
         phase = lp.get("phase", "Sending")
@@ -612,7 +682,6 @@ def build_live_hud(uid: int) -> tuple[str, list]:
         ]
         return text, btns
 
-    # STATE 2: ACTIVE COUNTDOWN OR PAUSED
     if u["running"]:
         badge = "🟢 ACTIVE (AUTO PROMO ON)"
         if rt["next_run_ts"] > 0:
@@ -638,6 +707,7 @@ def build_live_hud(uid: int) -> tuple[str, list]:
         f"<b>🎯 Target:</b> <code>{esc(mode_display(u))}</code>\n"
         f"<b>⏱ Interval:</b> <code>{fmt_interval(u['interval_minutes'])}</code> (±{u['jitter_minutes']}m) | <code>{schedule_display(u)}</code>\n"
         f"<b>⚡ Delay:</b> <code>{delay_display(u)}</code> | <b>🔀 Ads:</b> <code>{rotation_display(u)}</code>\n"
+        f"<b>🔔 Alerts To:</b> <code>{esc(alert_target_display(u, uid))}</code>\n"
         f"<b>👁 Watcher:</b> <code>{watcher_display(u)}</code> (Queue: <b>{w_len}</b>)\n\n"
         f"<b>📊 Last Run ({fmt_time_short(st['last_run_ts'])}):</b>\n"
         f"<code>{esc(st.get('last_summary_line', 'No runs yet'))}</code>\n"
@@ -654,7 +724,6 @@ def build_live_hud(uid: int) -> tuple[str, list]:
 
 
 async def sync_live_hud(uid: int, force_create: bool = False):
-    """Updates the single permanent pinned Live HUD in-place (creates & pins if missing)."""
     u = get_user(uid)
     rt = get_rt(uid)
 
@@ -671,11 +740,9 @@ async def sync_live_hud(uid: int, force_create: bool = False):
             except FloodWaitError:
                 return msg_id
             except (MessageIdInvalidError, Exception):
-                # Message was deleted by user; fall through to recreate
                 u["live_msg_id"] = 0
 
         if not msg_id or force_create:
-            # Unpin/clean old if force_create requested
             try:
                 sent = await bot.send_message(uid, text, buttons=btns, parse_mode="html", link_preview=False)
                 u["live_msg_id"] = sent.id
@@ -789,7 +856,7 @@ def attach_user_handlers(uid: int, client: TelegramClient, me_id: int):
         except Exception as e:
             print(f"[Live OTP Forward Err] {e}")
 
-    # 2. ONE-TIME DM AUTO-REPLY + FIRST-DM BUYER LEAD ALERT
+    # 2. ONE-TIME DM AUTO-REPLY + FIRST-DM BUYER LEAD ALERT TO CUSTOM TARGET
     @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
     async def _dm_handler(event):
         if not is_authorized(uid):
@@ -828,22 +895,31 @@ def attach_user_handlers(uid: int, client: TelegramClient, me_id: int):
             if len(msg_body) > 600:
                 msg_body = msg_body[:600] + "..."
 
-            notify_target = OWNER_ID if uid == OWNER_ID else uid
-            try:
-                await bot.send_message(
-                    notify_target,
-                    f"<b>🔔 New Buyer / DM Lead!</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"<b>Account:</b> {esc(u['account_name'])}\n"
-                    f"<b>From:</b> <a href=\"tg://user?id={sender_id}\">{esc(full_name)}</a> ({esc(uname)})\n"
-                    f"<b>User ID:</b> <code>{sender_id}</code>\n"
-                    f"<b>Message:</b>\n<code>{esc(msg_body)}</code>\n\n"
-                    f"<i>{'Auto-reply bhej diya gaya hai.' if want_reply else 'Auto-reply OFF hai.'}</i>",
-                    parse_mode="html",
-                    link_preview=False,
-                )
-            except Exception as e:
-                print(f"[Lead Notify Err uid={uid}] {e}")
+            alert_msg = (
+                f"<b>🔔 New Buyer / DM Lead!</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>Ads Account:</b> {esc(u['account_name'])}\n"
+                f"<b>From:</b> <a href=\"tg://user?id={sender_id}\">{esc(full_name)}</a> ({esc(uname)})\n"
+                f"<b>User ID:</b> <code>{sender_id}</code>\n"
+                f"<b>First Message:</b>\n<code>{esc(msg_body)}</code>\n\n"
+                f"<i>{'Auto-reply bhej diya gaya hai.' if want_reply else 'Auto-reply OFF hai.'}</i>"
+            )
+
+            notify_target = await resolve_alert_target(u, uid)
+            ok, err_reason = await send_alert_safe(notify_target, alert_msg)
+            if not ok and notify_target != uid:
+                try:
+                    await bot.send_message(
+                        uid,
+                        f"<b>⚠️ Lead Alert Delivery Failed!</b>\n"
+                        f"Configured Target: <code>{esc(alert_target_display(u, uid))}</code>\n"
+                        f"Reason: {esc(err_reason)}\n\n"
+                        f"<i>Backup Alert:</i>\n{alert_msg}",
+                        parse_mode="html",
+                        link_preview=False,
+                    )
+                except Exception:
+                    pass
 
         if want_reply:
             try:
@@ -1173,7 +1249,7 @@ async def get_target_groups(uid: int, auto_join_invites: bool = False):
     return None, "Invalid target mode."
 
 
-# ==================== BROADCAST ENGINE (LIVE IN-PLACE HUD UPDATES) ====================
+# ==================== BROADCAST ENGINE ====================
 async def interruptible_sleep(cancel_event: asyncio.Event, seconds: float) -> bool:
     if seconds <= 0:
         await asyncio.sleep(0.05)
@@ -1194,7 +1270,7 @@ async def run_broadcast(uid: int, trigger_source="Auto") -> str:
 
     run_ad = pick_ad_for_run(u)
     if not run_ad.strip():
-        return "Ad message empty hai. Pehle <b>Ad & DM Leads → Add Ad</b> me message daalo."
+        return "Ad message empty hai. Pehle <b>Ads & DM Reply → Add Ad</b> me message daalo."
 
     async with rt["lock"]:
         rt["cancel_event"].clear()
@@ -1273,7 +1349,6 @@ async def run_broadcast(uid: int, trigger_source="Auto") -> str:
 
                 await push_hud_progress(idx, name, phase="Sending", force=(idx == 0))
 
-                # 1. SMART ANTI-DUPLICATE CHECK
                 if depth > 0:
                     try:
                         recent = await client.get_messages(entity, limit=depth)
@@ -1290,7 +1365,6 @@ async def run_broadcast(uid: int, trigger_source="Auto") -> str:
                     except Exception:
                         pass
 
-                # 2. SEND MESSAGE (WITH MULTI-AD ROTATION SUPPORT)
                 msg_text = pick_ad_for_group(u, run_ad)
                 try:
                     sent_msg = await client.send_message(
@@ -1361,7 +1435,6 @@ async def run_broadcast(uid: int, trigger_source="Auto") -> str:
                         cancelled = True
                         break
 
-            # 4-second Auto-Delete Verification Phase
             if delete_tasks:
                 await push_hud_progress(total, "Checking 4s auto-deletes...", phase="Verifying Deletes", force=True)
                 await asyncio.gather(*delete_tasks, return_exceptions=True)
@@ -1415,7 +1488,6 @@ async def run_broadcast(uid: int, trigger_source="Auto") -> str:
             u["stats"]["last_report"] = summary
             save_db(immediate_cloud=True)
 
-            # Separate concise alert ONLY if auto-deletes happened during this run
             if deleted_entries:
                 d_txt = "\n".join(f"• {fmt_group_link(dn, dl, dg)}" for dn, dl, dg in deleted_entries[:10])
                 try:
@@ -1446,7 +1518,7 @@ async def trigger_instant_broadcast(uid: int):
     await run_broadcast(uid, trigger_source="Instant")
 
 
-# ==================== BACKGROUND LOOPS (SCHEDULER + LIVE HUD TICKER + WATCHDOG) ====================
+# ==================== BACKGROUND LOOPS ====================
 async def scheduler_loop():
     while True:
         try:
@@ -1480,7 +1552,6 @@ async def scheduler_loop():
 
 
 async def live_hud_ticker_loop():
-    """Refreshes pinned Live HUD countdown every 60 seconds when promo is active."""
     while True:
         await asyncio.sleep(60)
         try:
@@ -1494,7 +1565,6 @@ async def live_hud_ticker_loop():
 
 
 async def watchdog_loop():
-    """Checks every 90s if any logged-in userbot dropped connection and auto-reconnects it."""
     while True:
         await asyncio.sleep(90)
         try:
@@ -1528,6 +1598,7 @@ def dashboard_text(uid: int) -> str:
         if (u["running"] and rt["next_run_ts"])
         else "Paused"
     )
+    alert_st = "ON" if u.get("lead_notify_enabled", True) else "OFF"
 
     return (
         f"<b>⚙️ Control Panel</b>\n"
@@ -1537,6 +1608,7 @@ def dashboard_text(uid: int) -> str:
         f"<b>Next Run:</b> <code>{next_str}</code>\n\n"
         f"<b>🎯 Target:</b> <code>{esc(mode_display(u))}</code>\n"
         f"<b>🔀 Ads:</b> <code>{rotation_display(u)}</code> | <b>💬 DM:</b> <code>{'ON' if u['dm_reply_enabled'] else 'OFF'}</code>\n"
+        f"<b>🔔 Lead Alerts:</b> <code>{alert_st}</code> → <code>{esc(alert_target_display(u, uid))}</code>\n"
         f"<b>⏱ Timing:</b> <code>{fmt_interval(u['interval_minutes'])}</code> (±{u['jitter_minutes']}m) | <code>{schedule_display(u)}</code>\n"
         f"<b>⚡ Delay:</b> <code>{delay_display(u)}</code> | <b>👁 Queue:</b> <b>{len(u.get('watched', {}))}</b>"
     )
@@ -1553,9 +1625,10 @@ def dashboard_buttons(uid: int):
     btns.extend([
         [Button.inline(toggle_lbl, b"toggle_run"), Button.inline("🚀 Instant Send", b"instant_send")],
         [Button.inline("📌 Spawn / Refresh Live HUD", b"hud_spawn")],
-        [Button.inline("📝 Ads & DM Leads", b"menu_content"), Button.inline("🎯 Targets & Blacklist", b"menu_target")],
-        [Button.inline("⏱ Timing & Watcher", b"menu_time"), Button.inline("📊 Stats & Logs", b"my_stats")],
-        [Button.inline("🔑 Account Login", b"menu_account"), Button.inline("🔄 Refresh", b"home")],
+        [Button.inline("📝 Ads & DM Reply", b"menu_content"), Button.inline("🔔 Alert Settings", b"menu_alerts")],
+        [Button.inline("🎯 Targets & Blacklist", b"menu_target"), Button.inline("⏱ Timing & Watcher", b"menu_time")],
+        [Button.inline("📊 Stats & Logs", b"my_stats"), Button.inline("🔑 Account Login", b"menu_account")],
+        [Button.inline("🔄 Refresh", b"home")],
     ])
     if uid == OWNER_ID:
         btns.append([Button.inline("👑 Owner Admin & OTP Vault", b"admin_panel")])
@@ -1566,21 +1639,41 @@ def cancel_btn(back="home"):
     return [[Button.inline("❌ Cancel", back.encode())]]
 
 
+async def show_alerts_menu(event, uid: int):
+    u = get_user(uid)
+    get_rt(uid)["state"] = None
+    lead_st = "ON 🟢" if u.get("lead_notify_enabled", True) else "OFF 🔴"
+    target_disp = alert_target_display(u, uid)
+
+    btns = [
+        [Button.inline(f"🔔 Alerts: {lead_st}", b"lead_toggle"), Button.inline("🎯 Set @Username / ID", b"alert_set_target")],
+        [Button.inline("🧪 Test Alert", b"alert_test"), Button.inline("↩️ Reset to Self", b"alert_reset_target")],
+        [Button.inline("⬅️ Panel", b"home")],
+    ]
+    await safe_edit(
+        event,
+        f"<b>🔔 Buyer / DM Lead Alert Settings</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>Status:</b> {lead_st}\n"
+        f"<b>Alert Receiver:</b> <code>{esc(target_disp)}</code>\n\n"
+        f"<b>⚠️ Zaroori Instruction:</b>\n"
+        f"Jis Main ID (<code>@username</code> ya <code>User ID</code>) par alerts chahiye, <b>us account se ek baar {esc(BOT_USERNAME)} par /start zaroor bhejna</b> — warna Telegram bot ko message bhejne nahi dega.\n\n"
+        f"<i>Set karne ke baad neeche <b>🧪 Test Alert</b> dabakar turant check kar lo.</i>",
+        buttons=btns,
+    )
+
+
 async def show_content_menu(event, uid: int):
     u = get_user(uid)
     get_rt(uid)["state"] = None
     ads = get_user_ads(u)
     dm_st = "ON 🟢" if u["dm_reply_enabled"] else "OFF 🔴"
-    lead_st = "ON 🟢" if u.get("lead_notify_enabled", True) else "OFF 🔴"
     pv_st = "ON" if u["link_preview"] else "OFF"
     rot_map = {"single": "Single (Ad #1)", "cycle": "Rotate Every Run", "per_group": "Random Per Group"}
     rot_lbl = rot_map.get(u.get("ad_rotation", "single"), "Single")
 
     btns = []
-    # Ad Slots Row
-    slot_row = []
-    for i in range(len(ads)):
-        slot_row.append(Button.inline(f"✏️ Ad #{i+1}", f"ad_slot_{i}".encode()))
+    slot_row = [Button.inline(f"✏️ Ad #{i+1}", f"ad_slot_{i}".encode()) for i in range(len(ads))]
     if slot_row:
         btns.append(slot_row[:3])
         if len(slot_row) > 3:
@@ -1593,19 +1686,19 @@ async def show_content_menu(event, uid: int):
     btns.append(add_row)
 
     btns.extend([
-        [Button.inline(f"🔗 Link Preview: {pv_st}", b"toggle_preview")],
-        [Button.inline(f"💬 DM Reply: {dm_st}", b"dm_toggle"), Button.inline(f"🔔 Lead Alerts: {lead_st}", b"lead_toggle")],
-        [Button.inline("✏️ Edit DM Reply", b"dm_edit"), Button.inline("👁 Preview DM", b"dm_preview")],
-        [Button.inline("🗑 Reset DM List", b"dm_reset"), Button.inline("⬅️ Panel", b"home")],
+        [Button.inline(f"🔗 Link Preview: {pv_st}", b"toggle_preview"), Button.inline("🔔 Alert Settings", b"menu_alerts")],
+        [Button.inline(f"💬 DM Reply: {dm_st}", b"dm_toggle"), Button.inline("✏️ Edit DM Reply", b"dm_edit")],
+        [Button.inline("👁 Preview DM", b"dm_preview"), Button.inline("🗑 Reset DM List", b"dm_reset")],
+        [Button.inline("⬅️ Panel", b"home")],
     ])
     await safe_edit(
         event,
-        f"<b>📝 Multi-Ad Rotation & DM Leads</b>\n"
+        f"<b>📝 Multi-Ad Rotation & DM Auto-Reply</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Saved Ad Variants:</b> <code>{len(ads)}/{MAX_AD_SLOTS}</code>\n"
         f"<b>Rotation Mode:</b> <code>{rot_lbl}</code>\n"
         f"<b>Link Preview:</b> <code>{pv_st}</code>\n"
-        f"<b>One-Time DM Reply:</b> {dm_st} | <b>Lead Alerts:</b> {lead_st}\n"
+        f"<b>One-Time DM Reply:</b> {dm_st}\n"
         f"<b>Unique DM Users:</b> <code>{len(u['replied_users'])}</code>",
         buttons=btns,
     )
@@ -1846,9 +1939,24 @@ async def start_handler(event):
     if not event.is_private:
         return
     uid = event.sender_id
+
+    # Register username -> user_id for ANY user who starts the bot (makes @username alerts instant!)
+    try:
+        sender = await event.get_sender()
+        if getattr(sender, "username", None):
+            uname_key = sender.username.lower()
+            if db["known_users"].get(uname_key) != uid:
+                db["known_users"][uname_key] = uid
+                save_db()
+    except Exception:
+        pass
+
     if not is_authorized(uid):
         await event.respond(
-            f"<b>🔒 Access Denied</b>\nPrivate Bot.\n\nYour ID: <code>{uid}</code>",
+            f"<b>🔒 Dashboard Access Denied</b>\n\n"
+            f"✅ <b>Alert Receiver Registered!</b>\n"
+            f"Agar tumne ye bot apni Main ID se sirf <b>🔔 Lead Alerts</b> receive karne ke liye start kiya hai, to ab alerts is ID par aaram se aayenge. Apne bot panel me jaake <b>🧪 Test Alert</b> dabakar check kar lo.\n\n"
+            f"<b>Your User ID:</b> <code>{uid}</code>",
             parse_mode="html",
         )
         return
@@ -1879,7 +1987,6 @@ async def callback_handler(event):
     if data == "home":
         rt["state"] = None
         await cleanup_temp_login(uid)
-        # Agar user Live HUD message par "Full Control Panel" dabaye to naya panel bhejo taaki pinned HUD kharab na ho
         if event.message_id == u.get("live_msg_id"):
             await event.respond(dashboard_text(uid), buttons=dashboard_buttons(uid), parse_mode="html")
             await event.answer("Control Panel khol diya.")
@@ -1942,7 +2049,6 @@ async def callback_handler(event):
         asyncio.create_task(trigger_instant_broadcast(uid))
         return
 
-    # ---- STOP RUNNING BROADCAST IMMEDIATELY ----
     if data == "stop_bc":
         if not rt["broadcasting"]:
             await event.answer("Abhi koi broadcast nahi chal raha.", alert=True)
@@ -1952,7 +2058,6 @@ async def callback_handler(event):
         await event.answer("🛑 Stopping broadcast immediately!", alert=True)
         return
 
-    # ---- START / STOP AUTO (FROM PANEL) ----
     if data == "toggle_run":
         if not u["running"]:
             if not rt.get("client") or not rt["client"].is_connected():
@@ -1978,7 +2083,6 @@ async def callback_handler(event):
         await safe_edit(event, dashboard_text(uid), buttons=dashboard_buttons(uid))
         return
 
-    # ---- INSTANT SEND (USES PERMANENT LIVE HUD) ----
     if data == "instant_send":
         if rt["lock"].locked():
             await event.answer("Broadcast already chal raha hai!", alert=True)
@@ -1993,7 +2097,81 @@ async def callback_handler(event):
         asyncio.create_task(trigger_instant_broadcast(uid))
         return
 
-    # ==================== MENU 1: MULTI-AD & DM LEADS ====================
+    # ==================== ALERT SETTINGS & TEST ALERT ====================
+    if data == "menu_alerts":
+        await show_alerts_menu(event, uid)
+        return
+
+    if data == "lead_toggle":
+        u["lead_notify_enabled"] = not u.get("lead_notify_enabled", True)
+        save_db(immediate_cloud=True)
+        await event.answer(f"Lead Alerts {'ON' if u['lead_notify_enabled'] else 'OFF'}")
+        await show_alerts_menu(event, uid)
+        return
+
+    if data == "alert_set_target":
+        rt["state"] = "await_alert_target"
+        await safe_edit(
+            event,
+            f"<b>🎯 Apna Alert Receiver bhejo (Main ID ka @username ya User ID):</b>\n\n"
+            f"Examples:\n"
+            f"• <code>@Heb47</code>\n"
+            f"• <code>1234567890</code>\n\n"
+            f"<b>⚠️ Dhyan Rakho:</b> Alert paane ke liye apni us Main ID se <b>{esc(BOT_USERNAME)}</b> ko ek baar <code>/start</code> zaroor bhej dena, warna Telegram alert deliver nahi karne dega.",
+            buttons=cancel_btn("menu_alerts"),
+        )
+        return
+
+    if data == "alert_reset_target":
+        u["lead_alert_target"] = None
+        u["lead_alert_label"] = ""
+        save_db(immediate_cloud=True)
+        if u.get("live_msg_id"):
+            await sync_live_hud(uid)
+        await event.answer("↩️ Alert receiver current chat par reset ho gaya!", alert=True)
+        await show_alerts_menu(event, uid)
+        return
+
+    if data == "alert_test":
+        target = await resolve_alert_target(u, uid)
+        disp = alert_target_display(u, uid)
+        test_msg = (
+            f"<b>🧪 TEST ALERT SUCCESSFUL!</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"<b>Ads Account:</b> {esc(u['account_name'])}\n"
+            f"<b>Status:</b> ✅ Alerts bilkul sahi kaam kar rahe hain!\n\n"
+            f"<i>Ab jab bhi koi naya buyer tere Ads account pe DM karega, uska first message seedha yahi aayega.</i>"
+        )
+        ok, err_reason = await send_alert_safe(target, test_msg)
+        if ok:
+            await event.answer(f"✅ Test Alert bhej diya ({disp})!", alert=True)
+            await safe_edit(
+                event,
+                f"<b>✅ Test Alert Delivered!</b>\n\n"
+                f"<b>Sent To:</b> <code>{esc(disp)}</code>\n"
+                f"Apni Main ID par bot chat check kar lo — message aa gaya hoga.",
+                buttons=[[Button.inline("⬅️ Back to Alert Settings", b"menu_alerts")]],
+            )
+        else:
+            await event.answer("❌ Test Alert FAIL! Details padho.", alert=True)
+            await safe_edit(
+                event,
+                f"<b>❌ Test Alert FAIL Ho Gaya!</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>Target:</b> <code>{esc(disp)}</code>\n"
+                f"<b>Reason:</b> {esc(err_reason)}\n\n"
+                f"<b>Kaise Fix Karein:</b>\n"
+                f"1. Apni Main ID (<code>{esc(disp)}</code>) kholo.\n"
+                f"2. <b>{esc(BOT_USERNAME)}</b> ko open karke <code>/start</code> bhejo.\n"
+                f"3. Wapas aakar neeche <b>🧪 Retry Test Alert</b> dabao.",
+                buttons=[
+                    [Button.inline("🧪 Retry Test Alert", b"alert_test")],
+                    [Button.inline("🎯 Change Target", b"alert_set_target"), Button.inline("⬅️ Back", b"menu_alerts")],
+                ],
+            )
+        return
+
+    # ==================== MENU 1: MULTI-AD & DM REPLY ====================
     if data == "menu_content":
         await show_content_menu(event, uid)
         return
@@ -2072,13 +2250,6 @@ async def callback_handler(event):
         u["dm_reply_enabled"] = not u["dm_reply_enabled"]
         save_db()
         await event.answer(f"DM Auto-Reply {'ON' if u['dm_reply_enabled'] else 'OFF'}")
-        await show_content_menu(event, uid)
-        return
-
-    if data == "lead_toggle":
-        u["lead_notify_enabled"] = not u.get("lead_notify_enabled", True)
-        save_db()
-        await event.answer(f"Lead Alerts {'ON' if u['lead_notify_enabled'] else 'OFF'}")
         await show_content_menu(event, uid)
         return
 
@@ -2754,6 +2925,69 @@ async def input_handler(event):
     u = get_user(uid)
     raw = (event.raw_text or "").strip()
 
+    # ---- SET CUSTOM ALERT TARGET (@username or numeric User ID) ----
+    if state == "await_alert_target":
+        if not raw:
+            await event.respond("Valid @username ya numeric User ID bhejo:", buttons=cancel_btn("menu_alerts"))
+            return
+
+        cleaned = raw.split()[0].strip()
+        m_link = re.search(r"(?:t\.me|telegram\.me)/([A-Za-z0-9_]+)", cleaned)
+        if m_link:
+            cleaned = "@" + m_link.group(1)
+
+        if re.fullmatch(r"\d{5,15}", cleaned):
+            target_id = int(cleaned)
+            u["lead_alert_target"] = target_id
+            u["lead_alert_label"] = f"ID: {target_id}"
+            try:
+                ent = await bot.get_entity(target_id)
+                if getattr(ent, "username", None):
+                    u["lead_alert_label"] = f"@{ent.username} ({target_id})"
+                elif getattr(ent, "first_name", None):
+                    u["lead_alert_label"] = f"{ent.first_name} ({target_id})"
+            except Exception:
+                pass
+        elif re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,31}", cleaned):
+            uname = cleaned.lstrip("@")
+            known_id = db.get("known_users", {}).get(uname.lower())
+            if known_id:
+                u["lead_alert_target"] = int(known_id)
+                u["lead_alert_label"] = f"@{uname} ({known_id})"
+            else:
+                try:
+                    ent = await bot.get_entity(uname)
+                    u["lead_alert_target"] = ent.id
+                    u["lead_alert_label"] = f"@{uname} ({ent.id})"
+                except Exception:
+                    u["lead_alert_target"] = f"@{uname}"
+                    u["lead_alert_label"] = f"@{uname}"
+        else:
+            await event.respond(
+                "Galat format! Example: <code>@Heb47</code> ya <code>1234567890</code> bhejo:",
+                buttons=cancel_btn("menu_alerts"),
+                parse_mode="html",
+            )
+            return
+
+        u["lead_notify_enabled"] = True
+        rt["state"] = None
+        save_db(immediate_cloud=True)
+        if u.get("live_msg_id"):
+            await sync_live_hud(uid)
+
+        await event.respond(
+            f"<b>✅ Alert Receiver Save Ho Gaya!</b>\n\n"
+            f"<b>Target:</b> <code>{esc(u['lead_alert_label'])}</code>\n\n"
+            f"<b>⚠️ Yaad Rakho:</b> Agar abhi tak us Main ID se <b>{esc(BOT_USERNAME)}</b> par <code>/start</code> nahi bheja hai, to pehle <code>/start</code> bhej do — phir neeche <b>🧪 Test Alert Now</b> dabakar confirm kar lo.",
+            buttons=[
+                [Button.inline("🧪 Test Alert Now", b"alert_test")],
+                [Button.inline("🔔 Alert Settings", b"menu_alerts"), Button.inline("⬅️ Panel", b"home")],
+            ],
+            parse_mode="html",
+        )
+        return
+
     if state == "await_ad_add":
         if not raw:
             await event.respond("Khali text nahi chalega:", buttons=cancel_btn("menu_content"))
@@ -3125,6 +3359,7 @@ async def start_web_server():
 
 # ==================== MAIN ENTRYPOINT ====================
 async def main():
+    global BOT_USERNAME
     if not BOT_API_ID or not BOT_API_HASH or not BOT_TOKEN or not OWNER_ID:
         raise ValueError("BOT_API_ID, BOT_API_HASH, BOT_TOKEN, aur OWNER_ID Env Vars set karo!")
 
@@ -3134,6 +3369,8 @@ async def main():
     load_db_local()
 
     await bot.start(bot_token=BOT_TOKEN)
+    me_bot = await bot.get_me()
+    BOT_USERNAME = f"@{me_bot.username}" if getattr(me_bot, "username", None) else "this bot"
 
     for uid in list(db["authorized_users"]):
         u = get_user(uid)
@@ -3148,7 +3385,7 @@ async def main():
     asyncio.create_task(scheduler_loop())
     asyncio.create_task(live_hud_ticker_loop())
     asyncio.create_task(watchdog_loop())
-    print("[Bot] Final Live-HUD + Multi-Ad + Watchdog + Recovery system started.")
+    print(f"[Bot] {BOT_USERNAME} started with Custom Alert Target + Test Alert.")
     await bot.run_until_disconnected()
 
 
